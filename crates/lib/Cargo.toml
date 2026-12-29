@@ -53,8 +53,8 @@ serde_json = { workspace = true }
 selinux = { workspace = true, optional = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-std", "time", "process", "rt", "net"] }
-tokio-util = { workspace = true }
+tokio = { workspace = true, features = ["io-std", "time", "process", "rt", "rt-multi-thread", "net"] }
+tokio-util = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 xshell = { workspace = true, optional = true }

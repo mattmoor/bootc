@@ -61,6 +61,8 @@ use cap_std_ext::{
     dirext::CapStdExtDirExt,
 };
 use rustix::fs::{FlockOperation, flock};
+use tokio::runtime::Runtime;
+use tokio_util::context::RuntimeExt as _;
 
 use crate::bootc_composefs::boot::{
     ExpectedBootImageIds, ensure_correct_composefs_digest, expected_boot_image_ids,
@@ -394,6 +396,34 @@ pub(crate) fn inspect_image_fsverity_policy(
     crate::bootc_composefs::boot::image_fsverity_policy(repo, &entries)
 }
 
+/// A multi-thread runtime that can be dropped inside bootc's own runtime.
+struct WorkerRuntime(Option<Runtime>);
+
+impl Drop for WorkerRuntime {
+    fn drop(&mut self) {
+        // Dropping a Runtime in async context panics, because it waits for
+        // blocking tasks. This does not wait.
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// Run `fut` so that the tasks it spawns run in parallel on worker threads.
+///
+/// The calling thread still polls `fut` itself. That matters for a pull:
+/// skopeo gets a parent-death signal, which fires when the thread that started
+/// it exits.
+async fn with_worker_threads<T>(fut: impl Future<Output = Result<T>>) -> Result<T> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("Creating worker threads")?;
+    let wrapped = runtime.wrap(fut);
+    let _runtime = WorkerRuntime(Some(runtime));
+    wrapped.await
+}
+
 /// Pull an image directly into the composefs repository via skopeo.
 ///
 /// This is the default path: the image is fetched directly from the source
@@ -413,7 +443,9 @@ async fn pull_composefs_direct(
 
     let (reporter, prog_task) = progress::spawn(quiet, prog);
 
-    let pull_result = composefs_oci::pull(
+    // composefs-oci spawns a task per layer and decompresses inside it, so on
+    // bootc's current-thread runtime all layers would share one core.
+    let pull_result = with_worker_threads(composefs_oci::pull(
         repo,
         &imgref_str,
         None,
@@ -422,7 +454,7 @@ async fn pull_composefs_direct(
             progress: Some(reporter),
             ..Default::default()
         },
-    )
+    ))
     .await;
 
     // Awaiting the progress task after the pull future completes ensures the
@@ -816,6 +848,52 @@ mod tests {
                 "insecure={insecure} image_fsverity_policy={image_fsverity_policy:?} requested={requested} explicit={explicit}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_with_worker_threads_runs_tasks_in_parallel() {
+        let caller = std::thread::current().id();
+        let n = std::thread::available_parallelism().unwrap().get();
+        // Every task blocks its thread until all of them have started, so
+        // this only finishes if each one has a thread of its own.
+        let barrier = Arc::new(std::sync::Barrier::new(n));
+        let (polled_on, ran_on) = with_worker_threads(async {
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..n {
+                let barrier = Arc::clone(&barrier);
+                tasks.spawn(async move {
+                    let id = std::thread::current().id();
+                    assert_ne!(id, caller);
+                    barrier.wait();
+                    id
+                });
+            }
+            let ran_on = tasks.join_all().await;
+            Ok((std::thread::current().id(), ran_on))
+        })
+        .await
+        .unwrap();
+        assert_eq!(polled_on, caller);
+        let distinct: std::collections::HashSet<_> = ran_on.into_iter().collect();
+        assert_eq!(distinct.len(), n);
+    }
+
+    #[tokio::test]
+    async fn test_with_worker_threads_unwinds_on_panic() {
+        use futures_util::FutureExt as _;
+
+        // composefs-oci turns a panic in a layer task into one in the pull
+        // itself. A second panic while unwinding would abort the process.
+        let fut = with_worker_threads(async {
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(async { panic!("layer") });
+            Ok(tasks.join_all().await)
+        });
+        let panic = std::panic::AssertUnwindSafe(fut)
+            .catch_unwind()
+            .await
+            .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"layer"));
     }
 
     #[test]
